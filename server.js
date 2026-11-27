@@ -87,7 +87,8 @@ async function loginToGateway(req, res) {
 }
 
 export function createServer() {
-  const localKey = process.env.VHT_UI_LOCAL_ADMIN_KEY;
+  const gatewayOnly = process.env.VHT_UI_GATEWAY_ONLY === 'true';
+  const localKey = gatewayOnly ? undefined : process.env.VHT_UI_LOCAL_ADMIN_KEY;
   const localAdmin = Boolean(localKey);
   if (localAdmin && (Buffer.byteLength(localKey) < 32 || targets.goose !== 'http://127.0.0.1:5062')) {
     throw new Error('Local admin requires a dev-only signing key and the local Backend on 127.0.0.1:5062.');
@@ -104,18 +105,19 @@ export function createServer() {
       res.writeHead(403); res.end(); return;
     }
     const url = new URL(req.url, 'http://localhost');
+    const loopbackLogin = req.socket.remoteAddress === '127.0.0.1' && req.socket.localAddress === '127.0.0.1'
+      && /^127\.0\.0\.1(?::[0-9]{1,5})?$/.test(req.headers.host ?? '');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     if (url.pathname === '/ui-config' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-      const visible = ['goose', 'mcp-real'];
-      res.end(JSON.stringify({ targets: Object.fromEntries(visible.map(key => [key, targets[key]])), services: Object.fromEntries(visible.map(key => [key, services[key]])), ...(localAdmin ? { localAdmin } : {}) }));
+      const visible = gatewayOnly ? ['mcp-real'] : ['goose', 'mcp-real'];
+      res.end(JSON.stringify({ targets: Object.fromEntries(visible.map(key => [key, targets[key]])), services: Object.fromEntries(visible.map(key => [key, services[key]])), ...(localAdmin ? { localAdmin } : {}), ...(gatewayOnly ? { gatewayOnly, gatewayLoginAvailable: loopbackLogin } : {}) }));
       return;
     }
     if (url.pathname === '/gateway/login' && req.method === 'POST') {
       // An SSH forward may use a different browser-side port.
-      if (req.socket.remoteAddress !== '127.0.0.1' || req.socket.localAddress !== '127.0.0.1'
-          || !/^127\.0\.0\.1(?::[0-9]{1,5})?$/.test(req.headers.host ?? '')
+      if (!loopbackLogin
           || (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`)
           || req.headers['sec-fetch-site'] === 'cross-site') {
         return json(res, 403, { error: 'Để đăng nhập Gateway trên UI server, mở UI qua tunnel SSH tại http://127.0.0.1:15173.' });
@@ -129,7 +131,7 @@ export function createServer() {
         res.writeHead(403); res.end('Cross-origin proxy access denied'); return;
       }
       const isGateway = proxy[1] === 'mcp-real';
-      if (!targets[proxy[1]] || (localAdmin && proxy[1] !== 'goose' && !isGateway)) { res.writeHead(404); res.end('Unknown backend'); return; }
+      if (!targets[proxy[1]] || (gatewayOnly && !isGateway) || (localAdmin && proxy[1] !== 'goose' && !isGateway)) { res.writeHead(404); res.end('Unknown backend'); return; }
       const target = new URL(targets[proxy[1]]);
       if (isGateway && (!proxy[2].startsWith('/api/') || proxy[2].includes('%'))) {
         return json(res, 404, { error: 'Gateway route không được hỗ trợ.' });

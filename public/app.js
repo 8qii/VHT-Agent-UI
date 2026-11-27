@@ -646,6 +646,7 @@ function updateSettingsFields() {
 }
 function openSettings() {
   if (!config || $('#settings-dialog').open) return;
+  if (config.gatewayLoginAvailable === false) { $('#gateway-tunnel-note a').focus(); return; }
   $(`input[name=backend][value="${prefs.backend}"]`).checked = true; $('#auth-mode').value = prefs.mode; $('#demo-user').value = prefs.demoUser; $('#bearer-token').value = authToken; $('#direct-url').value = prefs.directUrl;
   $('#gateway-user-id').value = prefs.gatewayUserId;
   $('#gateway-password').value = '';
@@ -801,10 +802,11 @@ try {
   config = await response.json();
   for (const option of [...$('#service-switch').options]) if (!config.targets[option.value]) option.remove();
   for (const radio of document.querySelectorAll('input[name=backend]')) if (!config.targets[radio.value]) radio.closest('label').remove();
-  if (!config.targets[prefs.backend]) {
-    prefs.backend = 'goose';
+  if (config.gatewayOnly || !config.targets[prefs.backend]) {
+    prefs.backend = config.gatewayOnly ? 'mcp-real' : Object.keys(config.targets)[0];
     prefs.directUrl = '';
   }
+  if (config.gatewayLoginAvailable === false) $('#gateway-tunnel-note').hidden = false;
   await loadScope();
 }
 catch (error) { console.error('UI initialization failed:', error.message); toast('Không lấy được cấu hình UI. Khởi động UI bằng ./start.sh và tải lại trang.'); }

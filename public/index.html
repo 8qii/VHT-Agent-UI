@@ -33,6 +33,7 @@
         <div class="topbar-right"><label class="sr-only" for="service-switch">Chọn service chat</label><select id="service-switch" class="service-switch" aria-label="Chọn service chat"><option value="goose">Local · localhost</option><option value="mcp-real">Server · 35.0.0.102</option></select><button class="events-toggle" id="events-toggle" aria-pressed="false"><span data-icon="activity"></span> Events</button><button class="backend-button" id="backend-open"><span data-icon="layers"></span><span id="backend-label">Local · localhost</span><span data-icon="chevron"></span></button></div>
       </header>
       <div id="sandbox-note" class="sandbox-note" hidden>So sánh sandbox · Gemma4-26b · Dữ liệu LAB giả lập: LAB-1…6 (2 Spine, 4 Leaf), LAB-6 mất kết nối. Mỗi service có lịch sử riêng. Xem “Hoạt động” để mở prompt, tool và kết quả; thử cùng câu hỏi trong cuộc trò chuyện mới ở mỗi bên. Không thực thi cấu hình lên thiết bị thật.</div>
+      <div id="gateway-tunnel-note" class="sandbox-note" hidden>Để đăng nhập và chat, <a href="http://127.0.0.1:15173/">mở UI qua tunnel SSH</a>. Nếu chưa có tunnel, chạy <code>ssh -N -L 127.0.0.1:15173:127.0.0.1:5173 35.0.0.102</code> trên máy của bạn.</div>
       <div class="chat-scroll" id="chat-scroll">
         <section class="messages" id="messages" aria-label="Nội dung trò chuyện"></section>
       </div>
