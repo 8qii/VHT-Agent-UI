@@ -88,6 +88,12 @@ async function loginToGateway(req, res) {
 
 export function createServer() {
   const gatewayOnly = process.env.VHT_UI_GATEWAY_ONLY === 'true';
+  const serverBackend = 'http://127.0.0.1:5062';
+  const publicUrl = process.env.VHT_UI_PUBLIC_HTTPS_ORIGIN
+    ? new URL(process.env.VHT_UI_PUBLIC_HTTPS_ORIGIN) : null;
+  if (publicUrl && (!gatewayOnly || publicUrl.protocol !== 'https:' || publicUrl.href !== publicUrl.origin + '/')) {
+    throw new Error('VHT_UI_PUBLIC_HTTPS_ORIGIN requires Gateway-only mode and an HTTPS origin.');
+  }
   const localKey = gatewayOnly ? undefined : process.env.VHT_UI_LOCAL_ADMIN_KEY;
   const localAdmin = Boolean(localKey);
   if (localAdmin && (Buffer.byteLength(localKey) < 32 || targets.goose !== 'http://127.0.0.1:5062')) {
@@ -105,38 +111,55 @@ export function createServer() {
       res.writeHead(403); res.end(); return;
     }
     const url = new URL(req.url, 'http://localhost');
-    const loopbackLogin = req.socket.remoteAddress === '127.0.0.1' && req.socket.localAddress === '127.0.0.1'
-      && /^127\.0\.0\.1(?::[0-9]{1,5})?$/.test(req.headers.host ?? '');
+    const loopback = req.socket.remoteAddress === '127.0.0.1' && req.socket.localAddress === '127.0.0.1';
+    const loopbackLogin = loopback && /^127\.0\.0\.1(?::[0-9]{1,5})?$/.test(req.headers.host ?? '');
+    // The local HTTPS proxy must preserve Host and set (not append) this header.
+    const viaHttpsProxy = !!publicUrl && loopback && req.headers.host === publicUrl.host
+      && req.headers['x-forwarded-proto'] === 'https';
+    const gatewayLoginAvailable = loopbackLogin || viaHttpsProxy;
+    const expectedOrigin = viaHttpsProxy ? publicUrl.origin : `http://${req.headers.host}`;
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    if (publicUrl && !gatewayLoginAvailable && url.pathname === '/' && ['GET', 'HEAD'].includes(req.method)) {
+      res.writeHead(302, { Location: publicUrl.href, 'Cache-Control': 'no-store' });
+      res.end();
+      return;
+    }
     if (url.pathname === '/ui-config' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       const visible = gatewayOnly ? ['mcp-real'] : ['goose', 'mcp-real'];
-      res.end(JSON.stringify({ targets: Object.fromEntries(visible.map(key => [key, targets[key]])), services: Object.fromEntries(visible.map(key => [key, services[key]])), ...(localAdmin ? { localAdmin } : {}), ...(gatewayOnly ? { gatewayOnly, gatewayLoginAvailable: loopbackLogin } : {}) }));
+      const serviceInfo = gatewayOnly
+        ? { 'mcp-real': { ...services['mcp-real'], caption: 'Backend Agent · 35.0.0.102:5062' } }
+        : Object.fromEntries(visible.map(key => [key, services[key]]));
+      res.end(JSON.stringify({ targets: gatewayOnly ? { 'mcp-real': serverBackend } : Object.fromEntries(visible.map(key => [key, targets[key]])), services: serviceInfo, ...(localAdmin ? { localAdmin } : {}), ...(gatewayOnly ? { gatewayOnly, gatewayLoginAvailable } : {}) }));
       return;
     }
     if (url.pathname === '/gateway/login' && req.method === 'POST') {
       // An SSH forward may use a different browser-side port.
-      if (!loopbackLogin
-          || (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`)
+      if (!gatewayLoginAvailable
+          || (req.headers.origin && req.headers.origin !== expectedOrigin)
           || req.headers['sec-fetch-site'] === 'cross-site') {
-        return json(res, 403, { error: 'Để đăng nhập Gateway trên UI server, mở UI qua tunnel SSH tại http://127.0.0.1:15173.' });
+        return json(res, 403, { error: publicUrl
+          ? 'Mở ' + publicUrl.origin + ' để đăng nhập Gateway.'
+          : 'Để đăng nhập Gateway trên UI server, mở UI qua tunnel SSH tại http://127.0.0.1:15173.' });
       }
       return loginToGateway(req, res);
     }
     const proxy = url.pathname.match(/^\/backend\/(goose|dsh|native-grouped|mcp-grouped|native-full-real|native-real|mcp-real)(\/api\/chat(?:\/.*)?|\/api\/library(?:\/.*)?|\/api\/search|\/health\/ready)$/);
     if (proxy) {
       // Browser supplies owner authentication. Never read the workspace's private env.
-      if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) {
+      if (req.headers.origin && req.headers.origin !== expectedOrigin) {
         res.writeHead(403); res.end('Cross-origin proxy access denied'); return;
       }
       const isGateway = proxy[1] === 'mcp-real';
       if (!targets[proxy[1]] || (gatewayOnly && !isGateway) || (localAdmin && proxy[1] !== 'goose' && !isGateway)) { res.writeHead(404); res.end('Unknown backend'); return; }
-      const target = new URL(targets[proxy[1]]);
+      if (gatewayOnly && !gatewayLoginAvailable) return json(res, 403, { error: 'Mở UI qua HTTPS hoặc tunnel SSH để kết nối Gateway.' });
+      const directBackend = gatewayOnly && isGateway;
+      const target = new URL(directBackend ? serverBackend : targets[proxy[1]]);
       if (isGateway && (!proxy[2].startsWith('/api/') || proxy[2].includes('%'))) {
         return json(res, 404, { error: 'Gateway route không được hỗ trợ.' });
       }
-      target.pathname = (isGateway ? '/chatbot' : target.pathname.replace(/\/$/, '')) + proxy[2];
+      target.pathname = (isGateway && !directBackend ? '/chatbot' : target.pathname.replace(/\/$/, '')) + proxy[2];
       target.search = url.search;
       const headers = {};
       for (const key of ['accept', 'content-type', 'authorization', 'x-demo-user', 'cookie', 'if-none-match', 'if-match', 'idempotency-key', 'last-event-id']) {

@@ -135,6 +135,10 @@ ssh -N -L 127.0.0.1:15173:127.0.0.1:5173 35.0.0.102
 
 Giữ phiên SSH mở khi sử dụng UI. Mật khẩu Identity đi qua tunnel; cổng HTTP của server từ chối đăng nhập khi truy cập trực tiếp qua IP.
 
+Ở chế độ server (`VHT_UI_GATEWAY_ONLY=true`), UI đăng nhập với Identity qua Gateway, sau đó gửi JWT tới Backend Agent trên `http://127.0.0.1:5062` qua proxy nội bộ của UI. Backend xác thực JWT cho mỗi request chat.
+
+Khi đã có hostname HTTPS cho UI, đặt `VHT_UI_PUBLIC_HTTPS_ORIGIN=https://<hostname-ui>`. Reverse proxy trên cùng máy chuyển toàn bộ origin đó tới `http://127.0.0.1:5173`, giữ `Host` của người dùng và đặt `X-Forwarded-Proto: https` dựa trên kết nối đã mã hóa. Giữ SSE ở chế độ không buffer. Chỉ đặt biến này sau khi route HTTPS đã sẵn sàng: truy cập cổng HTTP bằng IP sẽ chuyển hướng tới origin HTTPS để đăng nhập Gateway.
+
 ## True model-text streaming
 
 Paired DSH source now supports optional `textSource=model_stream` previews in existing `assistant.text` SSE.
