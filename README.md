@@ -24,15 +24,20 @@ Hai launcher hiện tại cùng dùng `5062`. Vì vậy `.env.example` để c�
 ```dotenv
 VHT_BACKEND_URL=http://127.0.0.1:5062
 VHT_DSH_BACKEND_URL=http://127.0.0.1:5063
+VHT_GATEWAY_URL=https://deploy.harriot.io.vn
 HOST=127.0.0.1
 PORT=5173
 ```
 
 Sau khi đổi `.env`, khởi động lại UI. URL cũng có thể có deployment path prefix. Không đặt credentials trong URL.
 
+Để dùng Admin `…0001` với Backend DSH local, launcher dev cấp riêng `VHT_UI_LOCAL_ADMIN_KEY` cho UI. Backend local xác minh JWT với cùng khóa riêng, issuer `VHT.LocalDev` và audience `VHT.LocalBackend`. Mở `http://127.0.0.1:5173`: UI chỉ chuyển token tới `127.0.0.1:5062`. Không dùng khóa của Identity thật hoặc bật chế độ này khi triển khai.
+
 ## Sử dụng
 
 - Nhấn nút backend ở góc phải để chọn stack và xác thực.
+- **Server · 35.0.0.102:** mở UI tại `http://127.0.0.1:5173`, chọn **Server**, nhập **x-user-id** (UUID), **Tên đăng nhập** và **Mật khẩu** của cùng tài khoản Identity, rồi chọn **Lưu kết nối**. UI đăng nhập qua `/identity/api/auth/login` và dùng access token do Identity cấp để gọi `/chatbot/api/...` qua Gateway. UUID chỉ dùng để đối chiếu với tài khoản và tách lịch sử; Gateway xác thực bằng JWT.
+- Tab chỉ giữ access token trong bộ nhớ. Sau khi tải lại trang hoặc token hết hạn, đăng nhập lại để mở đúng lịch sử. Mật khẩu và refresh token không được ghi vào bộ nhớ trình duyệt lâu dài. `VHT_GATEWAY_URL` cấu hình origin HTTPS của Gateway; lựa chọn Server dùng origin này thay cho `VHT_MCP_REAL_URL`.
 - Development: nhập `X-Demo-User`; mặc định là user ID `00000000-0000-0000-0000-000000000001`. Backend phải bật cơ chế demo header và cấp quyền cho user đó.
 - Bearer: token chỉ giữ trong bộ nhớ của tab, không ghi localStorage hoặc URL. Khi tải lại, nhập token để khôi phục lịch sử đúng tài khoản.
 - Cookie: gửi `credentials: include`. Lịch sử chỉ giữ trong tab vì UI không biết danh tính cookie để phân vùng dữ liệu local. Cookie của origin backend khác không tự chuyển sang origin proxy; dùng kết nối trực tiếp/deployment cùng origin thích hợp và kiểm tra auth thật.
@@ -122,6 +127,14 @@ systemctl --user restart vht-agent-ui.service
 
 Mở `http://<server-ip>:5173`. UI proxy tới backend nội bộ và sử dụng auth đang được backend cấu hình. UUID/history có fallback cho HTTP qua IP. Với deployment Internet, cấu hình reverse proxy HTTPS và cơ chế auth tương ứng.
 
+Để đăng nhập **Server · 35.0.0.102**, mở tunnel từ máy của bạn rồi truy cập `http://127.0.0.1:15173`:
+
+```bash
+ssh -N -L 127.0.0.1:15173:127.0.0.1:5173 35.0.0.102
+```
+
+Giữ phiên SSH mở khi sử dụng UI. Mật khẩu Identity đi qua tunnel; cổng HTTP của server từ chối đăng nhập khi truy cập trực tiếp qua IP.
+
 ## True model-text streaming
 
 Paired DSH source now supports optional `textSource=model_stream` previews in existing `assistant.text` SSE.
@@ -148,4 +161,4 @@ Hai service được dựng riêng tại `sandboxes/grouped-chat/` của workspa
 
 ## Real customer comparison deployment
 
-`VHT_NATIVE_FULL_REAL_URL` selects the Native full Backend; `VHT_NATIVE_REAL_URL` selects Native grouped; `VHT_MCP_REAL_URL` selects the existing MCP grouped Backend. All URLs are used by the server proxy, so browser clients do not need direct access to Backend ports. Set `VHT_COMPARE_ONLY=true` to show only these three real-data services, and `HOST=0.0.0.0` for LAN/server hosting. Each service keeps separate history.
+`VHT_NATIVE_FULL_REAL_URL` selects the Native full Backend and `VHT_NATIVE_REAL_URL` selects Native grouped. These URLs are used by the server proxy. The Server 102 option in the current UI uses `VHT_GATEWAY_URL` and requires a real Identity account.

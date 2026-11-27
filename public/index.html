@@ -52,14 +52,23 @@
       <div class="dialog-heading"><div><div class="eyebrow">WORKSPACE</div><h2>Kết nối agent</h2></div><button type="button" class="icon-button close-dialog" aria-label="Đóng"><span data-icon="x"></span></button></div>
       <p class="dialog-description">Chọn backend đang chạy và tài khoản dùng cho cuộc trò chuyện.</p>
       <label for="backend-select">Backend</label>
-      <div class="backend-options"><label class="backend-option"><input type="radio" name="backend" value="goose" checked><span><strong>Local · localhost</strong><small>localhost:5062</small></span></label><label class="backend-option"><input type="radio" name="backend" value="mcp-real"><span><strong>Server · 35.0.0.102</strong><small>35.0.0.102:5062</small></span></label></div>
+      <div class="backend-options"><label class="backend-option"><input type="radio" name="backend" value="goose" checked><span><strong>Local · localhost</strong><small>localhost:5062</small></span></label><label class="backend-option"><input type="radio" name="backend" value="mcp-real"><span><strong>Server · 35.0.0.102</strong><small>Qua Gateway</small></span></label></div>
       <div class="target-info"><span data-icon="link"></span><span id="target-url"></span></div>
+      <div id="gateway-fields" hidden>
+        <label for="gateway-user-id">x-user-id</label><input id="gateway-user-id" maxlength="36" placeholder="UUID của tài khoản" autocomplete="off" spellcheck="false" aria-describedby="gateway-id-help">
+        <small id="gateway-id-help" class="field-help">Nhập UUID khớp với tài khoản Identity dùng để test.</small>
+        <label for="gateway-username">Tên đăng nhập</label><input id="gateway-username" autocomplete="username">
+        <label for="gateway-password">Mật khẩu</label><input id="gateway-password" type="password" autocomplete="current-password">
+      </div>
+      <p id="local-admin-note" class="field-help" hidden>Backend local dùng tài khoản Admin dev (…0001).</p>
+      <div id="local-auth-fields">
       <label for="auth-mode">Xác thực</label><select id="auth-mode"><option value="demo">Demo user (development)</option><option value="bearer">Bearer token</option><option value="cookie">Cookie / phiên đăng nhập</option></select>
       <div id="demo-field"><label for="demo-user">Demo user ID</label><input id="demo-user" placeholder="User ID" autocomplete="off"><small class="field-help">Gửi qua header X-Demo-User. Backend cần bật chế độ development.</small></div>
       <div id="bearer-field" hidden><label for="bearer-token">Access token</label><input id="bearer-token" type="password" autocomplete="off" placeholder="Nhập access token"><small class="field-help">Token chỉ được giữ trong bộ nhớ của tab này.</small></div>
       <details class="advanced"><summary>Kết nối trực tiếp đến URL khác</summary><label for="direct-url">Backend URL (tùy chọn)</label><input id="direct-url" type="url" placeholder="https://agent.example.com"><small class="field-help">Để trống để dùng proxy local. Kết nối trực tiếp cần backend cho phép CORS và phương thức xác thực tương ứng.</small></details>
+      </div>
       <p class="settings-error" id="settings-error" role="alert"></p>
-      <div class="dialog-footer"><button type="button" class="text-button" id="clear-history">Xóa lịch sử local</button><button type="submit" class="primary-button">Lưu kết nối <span data-icon="arrow-up-right"></span></button></div>
+      <div class="dialog-footer"><button type="button" class="text-button" id="clear-history">Xóa lịch sử local</button><button type="submit" class="primary-button" id="settings-save">Lưu kết nối <span data-icon="arrow-up-right"></span></button></div>
     </form>
   </dialog>
   <dialog id="action-dialog" class="settings-dialog">

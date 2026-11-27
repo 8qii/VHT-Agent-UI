@@ -48,7 +48,7 @@ function publicFields(value) {
   return Object.entries(value).filter(([, v]) => v == null || ['string', 'number', 'boolean'].includes(typeof v)).slice(0, 16).map(([k, v]) => `${k}: ${textValue(v)}`).join(' · ') || 'Thông tin có cấu trúc';
 }
 const statusLabels = { Pending: 'Đang chờ', Running: 'Đang xử lý', Uncertain: 'Chưa xác định kết quả', WaitingConfirmation: 'Chờ bạn xác nhận', Executing: 'Đang thực thi', Completed: 'Hoàn thành', Superseded: 'Đã có phiên bản mới', Rejected: 'Đã từ chối', Failed: 'Không hoàn thành', Cancelled: 'Đã dừng', Interrupted: 'Bị gián đoạn' };
-let config, prefs, authToken = '', scope = '', conversations = [], selectedId, observer, selection = 0, sending = false, renderQueued = false, storageTimer, toastTimer, currentAction;
+let config, prefs, authToken = '', gatewayToken = '', scope = '', conversations = [], selectedId, observer, selection = 0, sending = false, renderQueued = false, storageTimer, toastTimer, currentAction, gatewayLogin;
 const openEventRuns = new Set();
 const openEventRows = new Set();
 const openActivityRuns = new Set(), openActivityRows = new Set(), activityLoading = new Set(), activityAttempts = new Set();
@@ -58,19 +58,45 @@ const selectedReviews = () => [...configReviews.values()].filter(v => v.conversa
 const traceKey = runId => `${scope}:${runId}`;
 const connectionLabels = { connecting: 'Đang mở SSE', live: 'SSE trực tiếp', reconnecting: 'SSE đang kết nối lại', polling: 'Theo dõi qua GET', closed: 'SSE đã kết thúc', error: 'Lỗi kết nối' };
 try { prefs = JSON.parse(localStorage.getItem('vht-ui:settings')) || {}; } catch { prefs = {}; }
-prefs = { backend: 'goose', mode: 'demo', demoUser: '00000000-0000-0000-0000-000000000001', directUrl: '', ...prefs };
+prefs = { backend: 'goose', mode: 'demo', demoUser: '00000000-0000-0000-0000-000000000001', gatewayUserId: '', directUrl: '', ...prefs };
 const activeConversation = () => conversations.find(c => c.localId === selectedId);
 const latestState = () => activeConversation()?.messages.filter(m => m.role === 'assistant' && m.state).at(-1)?.state;
 const activeRun = () => { const s = latestState();
   if (s?.status === 'WaitingConfirmation' && s.hydrated && s.blocks?.some(isReviewCard)) return null;
   return s && (!isTerminal(s.status) || !s.hydrated) ? s : null;
 };
-function baseUrl() { return prefs.directUrl || `/backend/${prefs.backend}`; }
-function api() { return new ChatApi(baseUrl(), prefs.mode === 'demo' ? { 'X-Demo-User': prefs.demoUser } : prefs.mode === 'bearer' ? { Authorization: `Bearer ${authToken}` } : {}); }
+const isGateway = (backend = prefs.backend) => backend === 'mcp-real';
+const isLocalAdmin = (backend = prefs.backend) => config?.localAdmin && backend === 'goose';
+const gatewayReady = () => Boolean(gatewayToken && prefs.gatewayUserId);
+function baseUrl(backend = prefs.backend) {
+  return (!isGateway(backend) && !isLocalAdmin(backend) && prefs.directUrl) || `/backend/${backend}`;
+}
+const gatewayClient = (id, token, fetcher) => new ChatApi(baseUrl('mcp-real'), {
+  'X-User-Id': id, ...(token ? { Authorization: `Bearer ${token}` } : {}),
+}, fetcher);
+function api() {
+  if (isGateway()) {
+    const token = gatewayToken;
+    return gatewayClient(prefs.gatewayUserId, token, async (url, options) => {
+      const response = await fetch(url, { ...options, credentials: 'omit', redirect: 'error' });
+      if (response.status === 401 && isGateway() && token && token === gatewayToken) {
+        gatewayToken = '';
+        $('#health-label').textContent = 'Cần đăng nhập Gateway';
+        $('#health-dot').className = 'status-dot offline';
+        updateChrome(); updateComposer();
+        toast('Phiên Gateway đã hết hiệu lực. Mở Kết nối agent để đăng nhập lại.');
+      }
+      return response;
+    });
+  }
+  const autoAdmin = isLocalAdmin();
+  return new ChatApi(baseUrl(), autoAdmin ? {} : prefs.mode === 'demo' ? { 'X-Demo-User': prefs.demoUser } : prefs.mode === 'bearer' ? { Authorization: `Bearer ${authToken}` } : {});
+}
+function transientHistory() { return isGateway() ? !gatewayReady() : !isLocalAdmin() && prefs.mode === 'cookie'; }
 function toast(text) { $('#toast').textContent = text; $('#toast').classList.add('visible'); clearTimeout(toastTimer); toastTimer = setTimeout(() => $('#toast').classList.remove('visible'), 4500); }
 function save() {
   // Cookie identity can change outside this app; don't persist an unknown owner's chat.
-  if (prefs.mode === 'cookie') return;
+  if (transientHistory()) return;
   try { localStorage.setItem(scope, historyForStorage({ selectedId, conversations })); }
   catch { toast('Không lưu được lịch sử vào trình duyệt. Bạn vẫn có thể tiếp tục trong tab này.'); }
 }
@@ -79,11 +105,13 @@ async function loadScope() {
   selection++; observer?.abort(); clearTimeout(storageTimer); sending = false;
   for (const view of configReviews.values()) view.review.dispose(); configReviews.clear();
   privateTraces.clear(); traceScroll.clear();
-  const identity = prefs.mode === 'bearer' ? authToken : prefs.mode === 'demo' ? prefs.demoUser : 'cookie';
-  const input = new TextEncoder().encode([prefs.backend, prefs.directUrl || config.targets[prefs.backend], prefs.mode, identity].join('|'));
+  const mode = isGateway() ? 'gateway' : isLocalAdmin() ? 'local-admin' : prefs.mode;
+  const identity = mode === 'gateway' ? prefs.gatewayUserId : mode === 'bearer' ? authToken : mode === 'demo' ? prefs.demoUser : 'cookie';
+  const target = (mode !== 'gateway' && mode !== 'local-admin' && prefs.directUrl) || config.targets[prefs.backend];
+  const input = new TextEncoder().encode([prefs.backend, target, mode, identity].join('|'));
   const bytes = crypto.subtle ? await crypto.subtle.digest('SHA-256', input) : globalThis.sha256.arrayBuffer(input);
   scope = 'vht-ui:history:' + [...new Uint8Array(bytes)].map(n => n.toString(16).padStart(2, '0')).join('');
-  try { const stored = prefs.mode === 'cookie' ? {} : JSON.parse(localStorage.getItem(scope)) || {}; conversations = Array.isArray(stored.conversations) ? stored.conversations : []; selectedId = stored.selectedId; } catch { conversations = []; selectedId = null; }
+  try { const stored = transientHistory() ? {} : JSON.parse(localStorage.getItem(scope)) || {}; conversations = Array.isArray(stored.conversations) ? stored.conversations : []; selectedId = stored.selectedId; } catch { conversations = []; selectedId = null; }
   conversations = conversations.filter(c => c && Array.isArray(c.messages));
   for (const conversation of conversations) {
     if (!conversation.pending) continue;
@@ -105,7 +133,8 @@ function updateChrome() {
   const sourceNote = service?.sourceNote || (service?.sandbox ? 'Sandbox · Dữ liệu LAB giả lập: LAB-1…6. DB và lịch sử riêng. Không phải dữ liệu khách hàng.' : '');
   $('#sandbox-note').textContent = sourceNote;
   $('#sandbox-note').hidden = !!prefs.directUrl || !sourceNote;
-  $('#owner-caption').textContent = prefs.mode === 'demo' ? 'Development · Demo user' : prefs.mode === 'bearer' ? 'Bearer · phiên của tab' : 'Cookie · phiên đăng nhập';
+  $('#owner-caption').textContent = isGateway() ? (gatewayReady() ? 'Gateway · …' + prefs.gatewayUserId.slice(-8) : 'Gateway · cần đăng nhập') : isLocalAdmin() ? 'Dev local · Admin (…0001)' : prefs.mode === 'demo' ? 'Development · Demo user' : prefs.mode === 'bearer' ? 'Bearer · phiên của tab' : 'Cookie · phiên đăng nhập';
+  $('#owner-caption').title = isGateway() && gatewayReady() ? prefs.gatewayUserId : '';
 }
 function renderHistory() {
   $('#history').replaceChildren(); $('#chat-count').textContent = conversations.length;
@@ -508,12 +537,13 @@ function scheduleRender() {
 }
 function updateComposer() {
   const run = activeRun(), conversation = activeConversation(), pending = Boolean(conversation?.pending);
+  const needsGatewayLogin = isGateway() && !gatewayReady();
   const reviewBusy = selectedReviews().some(v => v.review.busy), reviewDirty = selectedReviews().some(v => v.review.dirty);
-  $('#send-button').disabled = !$('#prompt').value.trim() || sending || pending || Boolean(run) || reviewBusy || reviewDirty;
+  $('#send-button').disabled = needsGatewayLogin || !$('#prompt').value.trim() || sending || pending || Boolean(run) || reviewBusy || reviewDirty;
   $('#service-switch').disabled = sending;
   $('#cancel-run').hidden = !run || isTerminal(run.status) || ['WaitingConfirmation', 'Uncertain'].includes(run.status);
   $('#cancel-run').disabled = Boolean(run?.cancellationRequestedAt) || sending;
-  $('#composer-status').textContent = sending ? 'Đang gửi tin nhắn' : pending ? 'Chờ xác nhận lần gửi' : reviewBusy ? 'Đang xử lý cấu hình tại Backend' : reviewDirty ? 'Có cấu hình chưa lưu' : run ? statusLabels[run.status] || 'Đang xử lý' : 'Sẵn sàng trò chuyện';
+  $('#composer-status').textContent = needsGatewayLogin ? 'Đăng nhập trong Kết nối agent' : sending ? 'Đang gửi tin nhắn' : pending ? 'Chờ xác nhận lần gửi' : reviewBusy ? 'Đang xử lý cấu hình tại Backend' : reviewDirty ? 'Có cấu hình chưa lưu' : run ? statusLabels[run.status] || 'Đang xử lý' : 'Sẵn sàng trò chuyện';
   $('#session-note').textContent = reviewDirty ? 'Lưu hoặc bỏ chỉnh sửa cấu hình trước khi gửi tin nhắn.' : run?.status === 'WaitingConfirmation' ? 'Xem lại đề xuất và chọn hành động trước khi tiếp tục.' : run?.status === 'Uncertain' ? 'Backend chưa xác định kết quả. Chờ đối soát trước khi gửi thêm.' : '';
 }
 function fitTextarea() { $('#prompt').style.height = 'auto'; $('#prompt').style.height = Math.min($('#prompt').scrollHeight, 180) + 'px'; updateComposer(); }
@@ -538,6 +568,7 @@ function startObserver(runId = latestState()?.runId, streamFirst = false) {
 }
 async function submitPending(conversation) {
   if (sending || !conversation.pending) return;
+  if (isGateway() && !gatewayReady()) { openSettings(); return; }
   const pending = conversation.pending, generation = selection, client = api();
   const message = conversation.messages.find(m => m.localId === pending.assistantId);
   if (!message) return;
@@ -565,7 +596,7 @@ async function submitPending(conversation) {
 async function sendPrompt(event) {
   event.preventDefault(); const text = $('#prompt').value.trim();
   if (!text || sending || activeRun() || activeConversation()?.pending || selectedReviews().some(v => v.review.busy || v.review.dirty)) return;
-  if (prefs.mode === 'bearer' && !authToken) { openSettings(); return; }
+  if (isGateway() ? !gatewayReady() : !isLocalAdmin() && prefs.mode === 'bearer' && !authToken) { openSettings(); return; }
   let conversation = activeConversation();
   if (!conversation) { conversation = { localId: randomId(), title: text.slice(0, 52), messages: [], createdAt: new Date().toISOString() }; conversations.unshift(conversation); selectedId = conversation.localId; }
   const assistantId = randomId();
@@ -586,34 +617,99 @@ async function downloadArtifact(path, filename, control) {
   finally { if (control) control.disabled = false; }
 }
 async function checkHealth() {
-  const generation = selection; $('#health-label').textContent = 'Đang kiểm tra kết nối'; $('#health-check').disabled = true;
-  try { await api().request('/health/ready'); if (generation === selection) { $('#health-label').textContent = 'Backend sẵn sàng'; $('#health-dot').className = 'status-dot ready'; } }
-  catch (error) { if (generation === selection) { $('#health-label').textContent = 'Backend chưa kết nối'; $('#health-label').title = error.message; $('#health-dot').className = 'status-dot offline'; } }
-  finally { $('#health-check').disabled = false; }
+  const generation = selection, viaGateway = isGateway();
+  const label = $('#health-label'), indicator = $('#health-dot'), control = $('#health-check');
+  label.title = '';
+  if (viaGateway && !gatewayReady()) {
+    label.textContent = 'Cần đăng nhập Gateway'; indicator.className = 'status-dot offline'; control.disabled = false;
+    return;
+  }
+  label.textContent = 'Đang kiểm tra kết nối'; control.disabled = true;
+  try {
+    await api().request(viaGateway ? '/api/chat/sessions?limit=1' : '/health/ready', { raw: true }).then(response => response.body?.cancel());
+    if (generation === selection) { label.textContent = viaGateway ? 'Đã kết nối Gateway' : 'Backend sẵn sàng'; indicator.className = 'status-dot ready'; }
+  } catch (error) {
+    if (generation === selection) {
+      label.textContent = viaGateway && !gatewayReady() ? 'Cần đăng nhập Gateway' : 'Backend chưa kết nối';
+      label.title = error.message; indicator.className = 'status-dot offline';
+    }
+  } finally { control.disabled = false; }
 }
 function updateSettingsFields() {
   const backend = $('input[name=backend]:checked').value;
   $('#target-url').textContent = config.targets[backend] + (config.services?.[backend]?.sandbox ? ' · Dữ liệu LAB sandbox, không phải thiết bị thật.' : '');
+  $('#gateway-fields').hidden = !isGateway(backend);
+  $('#local-admin-note').hidden = !isLocalAdmin(backend);
+  $('#local-auth-fields').hidden = isGateway(backend) || isLocalAdmin(backend);
+  $('#direct-url').disabled = $('#local-auth-fields').hidden;
   $('#demo-field').hidden = $('#auth-mode').value !== 'demo'; $('#bearer-field').hidden = $('#auth-mode').value !== 'bearer';
 }
 function openSettings() {
+  if (!config || $('#settings-dialog').open) return;
   $(`input[name=backend][value="${prefs.backend}"]`).checked = true; $('#auth-mode').value = prefs.mode; $('#demo-user').value = prefs.demoUser; $('#bearer-token').value = authToken; $('#direct-url').value = prefs.directUrl;
+  $('#gateway-user-id').value = prefs.gatewayUserId;
+  $('#gateway-password').value = '';
   $('#settings-error').textContent = ''; updateSettingsFields(); $('#settings-dialog').showModal();
 }
 async function saveSettings(event) {
   event.preventDefault();
+  if (gatewayLogin) return;
   if (sending) { $('#settings-error').textContent = 'Đợi lần gửi hiện tại hoàn tất trước khi đổi kết nối.'; return; }
-  const directUrl = $('#direct-url').value.trim().replace(/\/$/, '');
-  if (directUrl) {
-    try { const url = new URL(directUrl); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash || url.search) throw new Error(); }
-    catch { $('#settings-error').textContent = 'URL cần dùng http/https, không chứa tài khoản, query hoặc fragment.'; return; }
+  const backend = $('input[name=backend]:checked').value;
+  const errorLabel = $('#settings-error');
+  errorLabel.textContent = '';
+  let next = { ...prefs, backend, directUrl: '' };
+  if (isGateway(backend)) {
+    const id = $('#gateway-user-id').value.trim().toLowerCase();
+    const username = $('#gateway-username').value.trim(), password = $('#gateway-password').value;
+    if (!/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(id) || id === '00000000-0000-0000-0000-000000000000') {
+      errorLabel.textContent = 'Nhập x-user-id hợp lệ (UUID của tài khoản).'; $('#gateway-user-id').focus(); return;
+    }
+    if (!username || !password) {
+      errorLabel.textContent = 'Nhập tên đăng nhập và mật khẩu Identity.'; return;
+    }
+    const login = gatewayLogin = new AbortController();
+    const controls = [$('#settings-save'), ...document.querySelectorAll('input[name=backend]')];
+    controls.forEach(node => { node.disabled = true; });
+    try {
+      const response = await fetch('/gateway/login', {
+        method: 'POST', credentials: 'omit', signal: AbortSignal.any([login.signal, AbortSignal.timeout(20000)]),
+        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ userId: id, username, password }),
+      });
+      const result = await response.json();
+      if (!response.ok) { errorLabel.textContent = result.error || 'Không đăng nhập được Gateway.'; return; }
+      const client = gatewayClient(id, result.accessToken, (url, options) => fetch(url, { ...options, credentials: 'omit', redirect: 'error' }));
+      // Validate access to Agent before committing the new identity or reading local history.
+      const probe = await client.request('/api/chat/sessions?limit=1', { raw: true, signal: login.signal });
+      await probe.body?.cancel();
+      if (login.signal.aborted || !$('#settings-dialog').open) return;
+      save();
+      gatewayToken = result.accessToken;
+      next.gatewayUserId = id;
+    } catch (error) {
+      if (!login.signal.aborted) errorLabel.textContent = error.status === 401 || error.status === 403
+        ? 'Gateway chưa cấp quyền truy cập Backend Agent cho tài khoản này.'
+        : 'Chưa xác minh được kết nối tới Backend Agent qua Gateway.';
+      return;
+    } finally {
+      $('#gateway-password').value = '';
+      gatewayLogin = undefined;
+      controls.forEach(node => { node.disabled = false; });
+    }
+  } else if (!isLocalAdmin(backend)) {
+    const directUrl = $('#direct-url').value.trim().replace(/\/$/, '');
+    if (directUrl) {
+      try { const url = new URL(directUrl); if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash || url.search) throw new Error(); }
+      catch { errorLabel.textContent = 'URL cần dùng http/https, không chứa tài khoản, query hoặc fragment.'; return; }
+    }
+    const mode = $('#auth-mode').value, demoUser = $('#demo-user').value.trim(), token = $('#bearer-token').value.trim();
+    if (mode === 'demo' && !demoUser || mode === 'bearer' && !token) { errorLabel.textContent = 'Nhập thông tin xác thực để tiếp tục.'; return; }
+    next = { ...next, mode, demoUser, directUrl };
+    authToken = token;
   }
-  const mode = $('#auth-mode').value, demoUser = $('#demo-user').value.trim();
-  if (mode === 'demo' && !demoUser || mode === 'bearer' && !$('#bearer-token').value.trim()) { $('#settings-error').textContent = 'Nhập thông tin xác thực để tiếp tục.'; return; }
-  prefs = { backend: $('input[name=backend]:checked').value, mode, demoUser, directUrl };
-  authToken = $('#bearer-token').value.trim();
+  prefs = next;
   try { localStorage.setItem('vht-ui:settings', JSON.stringify(prefs)); } catch {}
-  $('#settings-dialog').close(); await loadScope(); toast('Đã cập nhật kết nối.');
+  $('#settings-dialog').close(); await loadScope(); toast(isGateway() ? 'Đã xác thực tài khoản qua Gateway.' : 'Đã cập nhật kết nối.');
 }
 function openAction(action, runId) {
   if (!allowedAction(action, runId) || latestState()?.runId !== runId || latestState()?.status !== 'WaitingConfirmation') return;
@@ -673,10 +769,15 @@ $('#service-switch').addEventListener('change', async event => {
   save();
   prefs = { ...prefs, backend, directUrl: '', ...(config.services?.[backend]?.sandbox || config.services?.[backend]?.demoUser ? { mode: 'demo', demoUser: config.services[backend].demoUser || '00000000-0000-0000-0000-000000000003' } : {}) };
   try { localStorage.setItem('vht-ui:settings', JSON.stringify(prefs)); } catch {}
-  await loadScope(); toast('Đã chuyển sang ' + (config.services?.[backend]?.label || backend));
+  await loadScope();
+  if (isGateway() && !gatewayReady()) openSettings();
+  else toast('Đã chuyển sang ' + (config.services?.[backend]?.label || backend));
 });
 document.querySelectorAll('.close-dialog').forEach(node => node.addEventListener('click', () => node.closest('dialog').close()));
-$('#health-check').addEventListener('click', checkHealth);
+$('#settings-dialog').addEventListener('close', () => { gatewayLogin?.abort(); $('#gateway-password').value = ''; });
+$('#health-check').addEventListener('click', () => {
+  if (isGateway() && !gatewayReady()) openSettings(); else checkHealth();
+});
 $('#menu-toggle').addEventListener('click', () => $('#sidebar').classList.toggle('open')); $('#sidebar-overlay').addEventListener('click', () => $('#sidebar').classList.remove('open'));
 $('#action-form').addEventListener('submit', confirmAction);
 $('#cancel-run').addEventListener('click', async () => {
@@ -694,5 +795,16 @@ $('#clear-history').addEventListener('click', () => {
   observer?.abort(); selection++; conversations = []; selectedId = null; save(); $('#settings-dialog').close(); renderHistory(); renderMessages(); updateComposer();
 });
 window.addEventListener('pagehide', () => { clearTimeout(storageTimer); save(); observer?.abort(); });
-try { const response = await fetch('/ui-config'); if (!response.ok) throw new Error(); config = await response.json(); for (const option of [...$('#service-switch').options]) if (!config.targets[option.value]) option.remove(); for (const radio of document.querySelectorAll('input[name=backend]')) if (!config.targets[radio.value]) radio.closest('label').remove(); if (!config.targets[prefs.backend]) { prefs.backend = 'goose'; prefs.directUrl = ''; } await loadScope(); }
+try {
+  const response = await fetch('/ui-config');
+  if (!response.ok) throw new Error();
+  config = await response.json();
+  for (const option of [...$('#service-switch').options]) if (!config.targets[option.value]) option.remove();
+  for (const radio of document.querySelectorAll('input[name=backend]')) if (!config.targets[radio.value]) radio.closest('label').remove();
+  if (!config.targets[prefs.backend]) {
+    prefs.backend = 'goose';
+    prefs.directUrl = '';
+  }
+  await loadScope();
+}
 catch (error) { console.error('UI initialization failed:', error.message); toast('Không lấy được cấu hình UI. Khởi động UI bằng ./start.sh và tải lại trang.'); }

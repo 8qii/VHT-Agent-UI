@@ -1,17 +1,22 @@
 import http from 'node:http';
 import https from 'node:https';
+import { createHmac } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 
 const root = path.resolve(fileURLToPath(new URL('./public/', import.meta.url)));
 const mime = { '.html': 'text/html', '.css': 'text/css', '.js': 'text/javascript', '.svg': 'image/svg+xml', '.md': 'text/plain' };
+const gateway = new URL(process.env.VHT_GATEWAY_URL || 'https://deploy.harriot.io.vn');
+if (gateway.protocol !== 'https:' || gateway.href !== gateway.origin + '/') {
+  throw new Error('VHT_GATEWAY_URL must be an HTTPS origin without credentials or a path.');
+}
 export const targets = {
   goose: process.env.VHT_BACKEND_URL || 'http://127.0.0.1:5062',
   dsh: process.env.VHT_DSH_BACKEND_URL || 'http://127.0.0.1:5062',
   'native-full-real': process.env.VHT_NATIVE_FULL_REAL_URL || 'http://127.0.0.1:5071',
   'native-real': process.env.VHT_NATIVE_REAL_URL || 'http://127.0.0.1:5069',
-  'mcp-real': process.env.VHT_MCP_REAL_URL || 'http://35.0.0.102:5062',
+  'mcp-real': gateway.origin,
   'native-grouped': process.env.VHT_NATIVE_GROUPED_URL || 'http://127.0.0.1:5067',
   'mcp-grouped': process.env.VHT_MCP_GROUPED_URL || 'http://127.0.0.1:5068',
 };
@@ -20,7 +25,7 @@ export const services = {
   dsh: { label: 'VHT Backend DSH', caption: 'VHT-Agent-Backend-DSH' },
   'native-full-real': { transport: 'native', label: 'Native full · dữ liệu thật', caption: 'Native full · toàn bộ tool được cấp quyền', demoUser: '00000000-0000-0000-0000-000000000001', sourceNote: 'Native full · Nguồn khách hàng thật; nạp toàn bộ schema được cấp cho lượt chạy. DB, lịch sử và file riêng; Documents vẫn theo quyền đính kèm. Cùng handler và guard với MCP grouped.' },
   'native-real': { transport: 'native', label: 'Native grouped · dữ liệu thật', caption: 'Native grouped · nạp tool theo nhóm', demoUser: '00000000-0000-0000-0000-000000000001', sourceNote: 'Native grouped · Nguồn khách hàng thật; DB, file và bucket riêng. Hỗ trợ Query, Reporting, bản nháp Device Config và Documents qua API đính kèm. Accept là thao tác riêng, có thể TRY và tạo ConfigSetup Draft; không APPLY.' },
-  'mcp-real': { transport: 'native', label: 'Server · 35.0.0.102', caption: '35.0.0.102:5062' },
+  'mcp-real': { transport: 'native', label: 'Server · 35.0.0.102', caption: 'Gateway · ' + gateway.host },
   'native-grouped': { transport: 'native', label: 'Native grouped', caption: 'Sandbox · JSONL → .NET worker', sandbox: true },
   'mcp-grouped': { label: 'MCP grouped', caption: 'Sandbox · MCP stdio → .NET server', sandbox: true },
 };
@@ -31,16 +36,91 @@ for (const value of Object.values(targets)) {
   }
 }
 
+function userId(value) {
+  return typeof value === 'string' && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value)
+    && value !== '00000000-0000-0000-0000-000000000000' ? value.toLowerCase() : null;
+}
+function tokenUserId(token) {
+  if (typeof token !== 'string' || !/^[\w-]+\.[\w-]+\.[\w-]+$/.test(token)) return null;
+  // Compare the requested account locally; the Gateway verifies the signed token.
+  try { return userId(JSON.parse(Buffer.from(token.split('.')[1], 'base64url')).sub); }
+  catch { return null; }
+}
+function json(res, status, value) {
+  res.writeHead(status, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  res.end(JSON.stringify(value));
+}
+async function loginToGateway(req, res) {
+  const chunks = [];
+  let size = 0, input;
+  try {
+    for await (const chunk of req.iterator({ destroyOnReturn: false })) {
+      if ((size += chunk.length) > 8192) {
+        req.resume();
+        return json(res, 413, { error: 'Thông tin đăng nhập quá dài.' });
+      }
+      chunks.push(chunk);
+    }
+    input = JSON.parse(Buffer.concat(chunks));
+  } catch { return json(res, 400, { error: 'Thông tin đăng nhập không hợp lệ.' }); }
+  const id = userId(input?.userId);
+  const username = typeof input?.username === 'string' ? input.username.trim() : '';
+  const password = typeof input?.password === 'string' ? input.password : '';
+  if (!id || !username || !password) return json(res, 400, { error: 'Nhập x-user-id (UUID), tên đăng nhập và mật khẩu.' });
+  try {
+    const response = await fetch(new URL('/identity/api/auth/login', targets['mcp-real']), {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15000),
+      headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username, password }),
+    });
+    if (!response.ok) {
+      await response.body?.cancel();
+      if ([400, 401, 403].includes(response.status)) return json(res, response.status, { error: 'Gateway từ chối đăng nhập. Kiểm tra tài khoản và mật khẩu.' });
+      if (response.status === 429) return json(res, 429, { error: 'Quá nhiều lần đăng nhập. Vui lòng thử lại sau.' });
+      return json(res, 502, { error: 'Gateway chưa thể xử lý đăng nhập.' });
+    }
+    const { accessToken } = await response.json();
+    const actualId = tokenUserId(accessToken);
+    if (!actualId) return json(res, 502, { error: 'Gateway không trả về thông tin xác thực hợp lệ.' });
+    if (actualId !== id) return json(res, 403, { error: 'x-user-id không khớp với tài khoản đã đăng nhập.' });
+    return json(res, 200, { accessToken });
+  } catch { return json(res, 502, { error: 'Không kết nối được tới Identity qua Gateway.' }); }
+}
+
 export function createServer() {
+  const localKey = process.env.VHT_UI_LOCAL_ADMIN_KEY;
+  const localAdmin = Boolean(localKey);
+  if (localAdmin && (Buffer.byteLength(localKey) < 32 || targets.goose !== 'http://127.0.0.1:5062')) {
+    throw new Error('Local admin requires a dev-only signing key and the local Backend on 127.0.0.1:5062.');
+  }
+  const localToken = () => {
+    const encode = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+    const payload = encode({ iss: 'VHT.LocalDev', aud: 'VHT.LocalBackend', sub: '00000000-0000-0000-0000-000000000001', exp: Math.floor(Date.now() / 1000) + 300 });
+    const unsigned = `${encode({ alg: 'HS256', typ: 'JWT' })}.${payload}`;
+    return `${unsigned}.${createHmac('sha256', localKey).update(unsigned).digest('base64url')}`;
+  };
   return http.createServer(async (req, res) => {
+    if (localAdmin && (req.socket.remoteAddress !== '127.0.0.1' || req.socket.localAddress !== '127.0.0.1'
+        || req.headers.host !== `127.0.0.1:${req.socket.localPort}` || req.headers['sec-fetch-site'] === 'cross-site')) {
+      res.writeHead(403); res.end(); return;
+    }
     const url = new URL(req.url, 'http://localhost');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
     if (url.pathname === '/ui-config' && req.method === 'GET') {
       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
       const visible = ['goose', 'mcp-real'];
-      res.end(JSON.stringify({ targets: Object.fromEntries(visible.map(key => [key, targets[key]])), services: Object.fromEntries(visible.map(key => [key, services[key]])) }));
+      res.end(JSON.stringify({ targets: Object.fromEntries(visible.map(key => [key, targets[key]])), services: Object.fromEntries(visible.map(key => [key, services[key]])), ...(localAdmin ? { localAdmin } : {}) }));
       return;
+    }
+    if (url.pathname === '/gateway/login' && req.method === 'POST') {
+      // An SSH forward may use a different browser-side port.
+      if (req.socket.remoteAddress !== '127.0.0.1' || req.socket.localAddress !== '127.0.0.1'
+          || !/^127\.0\.0\.1(?::[0-9]{1,5})?$/.test(req.headers.host ?? '')
+          || (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`)
+          || req.headers['sec-fetch-site'] === 'cross-site') {
+        return json(res, 403, { error: 'Để đăng nhập Gateway trên UI server, mở UI qua tunnel SSH tại http://127.0.0.1:15173.' });
+      }
+      return loginToGateway(req, res);
     }
     const proxy = url.pathname.match(/^\/backend\/(goose|dsh|native-grouped|mcp-grouped|native-full-real|native-real|mcp-real)(\/api\/chat(?:\/.*)?|\/api\/library(?:\/.*)?|\/api\/search|\/health\/ready)$/);
     if (proxy) {
@@ -48,13 +128,29 @@ export function createServer() {
       if (req.headers.origin && req.headers.origin !== `http://${req.headers.host}`) {
         res.writeHead(403); res.end('Cross-origin proxy access denied'); return;
       }
-      if (!targets[proxy[1]]) { res.writeHead(404); res.end('Unknown backend'); return; }
+      const isGateway = proxy[1] === 'mcp-real';
+      if (!targets[proxy[1]] || (localAdmin && proxy[1] !== 'goose' && !isGateway)) { res.writeHead(404); res.end('Unknown backend'); return; }
       const target = new URL(targets[proxy[1]]);
-      target.pathname = target.pathname.replace(/\/$/, '') + proxy[2];
+      if (isGateway && (!proxy[2].startsWith('/api/') || proxy[2].includes('%'))) {
+        return json(res, 404, { error: 'Gateway route không được hỗ trợ.' });
+      }
+      target.pathname = (isGateway ? '/chatbot' : target.pathname.replace(/\/$/, '')) + proxy[2];
       target.search = url.search;
       const headers = {};
       for (const key of ['accept', 'content-type', 'authorization', 'x-demo-user', 'cookie', 'if-none-match', 'if-match', 'idempotency-key', 'last-event-id']) {
         if (req.headers[key]) headers[key] = req.headers[key];
+      }
+      if (isGateway) {
+        const id = userId(req.headers['x-user-id']);
+        const token = headers.authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
+        if (!id || !token) return json(res, 401, { error: 'Đăng nhập tài khoản để kết nối Gateway.' });
+        if (tokenUserId(token) !== id) return json(res, 403, { error: 'x-user-id không khớp với tài khoản đã đăng nhập.' });
+        delete headers['x-demo-user'];
+        delete headers.cookie;
+      } else if (localAdmin) {
+        delete headers['x-demo-user'];
+        delete headers.cookie;
+        headers.authorization = `Bearer ${localToken()}`;
       }
       const transport = target.protocol === 'https:' ? https : http;
       const upstream = transport.request(target, { method: req.method, headers }, response => {
@@ -96,7 +192,7 @@ export function createServer() {
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-  const host = process.env.HOST || '127.0.0.1';
+  const host = process.env.VHT_UI_LOCAL_ADMIN_KEY ? '127.0.0.1' : process.env.HOST || '127.0.0.1';
   const port = Number(process.env.PORT || 5173);
   createServer().listen(port, host, () => console.log(`VHT Agent UI: http://${host}:${port}`));
 }
